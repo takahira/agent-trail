@@ -20,8 +20,11 @@ jobs:
       # release. The macOS slot verifies the POSIX-FS + flock paths on that OS.
       matrix:
         os: [ubuntu-latest]
-        python: ["3.9", "3.14"]
+        python: ["3.14"]
         include:
+          # ubuntu-latest (26.04) ships no Python 3.9 build; run the floor on 24.04.
+          - os: ubuntu-24.04
+            python: "3.9"
           - os: macos-latest
             python: "3.14"
     steps:
