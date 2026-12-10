@@ -103,7 +103,8 @@ which would silently stop every audit hook from running.
 
 Environment:
 
-- `ALOG_DATA` — store location (default: `<cwd>/.alog`)
+- `ALOG_DATA` — store location (default: `<cwd>/.alog`, or the session's
+  existing store at an ancestor of the cwd, so a `cd` does not split a session)
 - `ALOG_DEBUG=1` — print the hook's internal log to stderr
 - `ALOG_MAX_TREE_FILES` — file-count ceiling for one whole-tree `Bash` snapshot
   (default `20000`; `0` disables)
@@ -283,7 +284,8 @@ Honest scope — this records a lot, but not everything:
   within one `session_id`, and attribution compares paths relative to each tool's
   reported `cwd`; two tools in one session running under *different* working
   directories can mis-attribute a change (best-effort). Claude Code sends a stable
-  session cwd, so this is a limitation for other Pre/PostToolUse agents. Two Claude Code sessions (e.g. two terminal tabs) working the
+  session cwd (a Post after a `cd` is diffed against its Pre's cwd), so this is a
+  limitation for other Pre/PostToolUse agents. Two Claude Code sessions (e.g. two terminal tabs) working the
   same tree get independent sessions with no cross-session lock, so a change made
   by session B can be attributed `exclusive` in session A's log. Run one session
   per work tree if you need exact attribution.

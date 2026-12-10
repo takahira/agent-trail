@@ -471,6 +471,68 @@ def data_dir(cwd: str) -> str:
     return os.environ.get("ALOG_DATA") or os.path.join(cwd, ".alog")
 
 
+# How many ancestor directories resolve_store() inspects at most (a path depth cap,
+# not a tree walk: each step is two lstat calls).
+MAX_STORE_ANCESTORS = 64
+
+
+def _store_has_session(store: str, safe: str) -> bool:
+    """True if ``store`` is a real directory WE own that already holds this
+    session's log or pending stack. lstat only (never follows a symlink), so a
+    planted ``.alog`` symlink or a store owned by another user is never adopted."""
+    try:
+        st = os.lstat(store)
+    except OSError:
+        return False
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+        return False
+    for p in (os.path.join(store, "sessions", safe + ".ndjson"),
+              os.path.join(store, "pending", safe + ".json")):
+        try:
+            if stat.S_ISREG(os.lstat(p).st_mode):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def resolve_store(cwd: str, session) -> str:
+    """The store for this event: ``$ALOG_DATA`` if set, else the session's EXISTING
+    store if one is found at ``cwd`` or an ancestor of it (then at
+    ``$CLAUDE_PROJECT_DIR``), else ``<cwd>/.alog``.
+
+    Claude Code reports the cwd AFTER a Bash command's own ``cd`` on the Post (and
+    on every later event), so keying the store purely on the payload cwd split one
+    tool call across two stores: the Pre in ``A/.alog``, the Post in
+    ``A/sub/.alog``. The Post then found no Pre (``had_before: false``, parent-level
+    changes lost), the orphan Pre made later Bash in ``A`` 'ambiguous' for up to
+    PENDING_TTL, and the session fragmented per cd target. Sticking to the store
+    that already holds the session keeps it in one place. Only an explicit
+    session_id is followed upward -- an id-less payload ('default') could otherwise
+    adopt an unrelated store. Cost is a bounded number of lstat calls, no tree walk.
+    """
+    if os.environ.get("ALOG_DATA"):
+        return data_dir(cwd)
+    if not isinstance(session, str) or not session:
+        return data_dir(cwd)
+    safe = _safe_session(session)
+    d = cwd
+    for _ in range(MAX_STORE_ANCESTORS):
+        store = os.path.join(d, ".alog")
+        if _store_has_session(store, safe):
+            return store
+        parent = os.path.dirname(d)
+        if parent == d:
+            break
+        d = parent
+    proj = os.environ.get("CLAUDE_PROJECT_DIR")
+    if proj and os.path.isabs(proj):
+        store = os.path.join(proj, ".alog")
+        if _store_has_session(store, safe):
+            return store
+    return data_dir(cwd)
+
+
 class StorePathUnsafe(Exception):
     """A fixed store path is a symlink (or not a directory) -- refuse to use it."""
 
@@ -1274,6 +1336,64 @@ def snapshot_set(abs_paths: List[str], cwd: str,
     return snap
 
 
+# Per-session cache/state files (manifest, pending stack, transcript cursor) are
+# one file per session and were never deleted, so a long-lived store grew without
+# bound. Files untouched for this long belong to finished sessions and are pruned.
+# Losing one is harmless: a manifest is a cache (one re-hash), a pending stack this
+# old holds only Pres far past PENDING_TTL, and a cursor is an I/O hint (the turn
+# dedup gate prevents double counting on a re-read). Session logs and lock files
+# are never pruned (the log is the audit data; unlinking a lock file under a live
+# flock would let two holders in).
+STORE_PRUNE_AGE_SECONDS = 7 * 86400
+# Prune at most this often per store: one lstat of a marker file per hook call
+# otherwise. The scan itself lists only the three small per-session directories.
+STORE_PRUNE_INTERVAL_SECONDS = 86400
+_PRUNE_DIRS = ("manifests", "pending", "cursors")
+_PRUNE_MARKER = ".last_prune"
+
+
+def prune_stale_store(base: str, now: Optional[float] = None) -> None:
+    """Delete stale per-session manifest/pending/cursor files (by mtime), at most
+    once per STORE_PRUNE_INTERVAL_SECONDS. Uses the real wall clock (file mtimes
+    are real even under ALOG_FROZEN_CLOCK). Best-effort: never raises OSError."""
+    now = time.time() if now is None else now
+    marker = os.path.join(base, _PRUNE_MARKER)
+    try:
+        st = os.lstat(marker)
+        if stat.S_ISREG(st.st_mode) and now - st.st_mtime < STORE_PRUNE_INTERVAL_SECONDS:
+            return
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return
+    # Claim this run first so concurrent hooks do not all rescan.
+    try:
+        fd = os.open(marker, os.O_WRONLY | os.O_CREAT | _SAFE_STORE_OPEN, 0o600)
+        try:
+            os.utime(fd, (now, now))
+        finally:
+            os.close(fd)
+    except (OSError, NotImplementedError):
+        return
+    cutoff = now - STORE_PRUNE_AGE_SECONDS
+    for sub in _PRUNE_DIRS:
+        try:
+            it = os.scandir(os.path.join(base, sub))
+        except OSError:
+            continue
+        with it:
+            for ent in it:
+                if not ent.name.endswith((".json", ".tmp")):
+                    continue
+                try:
+                    est = ent.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISREG(est.st_mode) and est.st_mtime < cutoff:
+                    with contextlib.suppress(OSError):
+                        os.unlink(ent.path)
+
+
 # ---- whole-tree snapshot with a persistent reuse manifest (Bash) ----------
 
 def manifest_path(base: str, session: str) -> str:
@@ -1567,6 +1687,25 @@ def session_lock(base: str, session: str):
 
 def pending_path(base: str, session: str) -> str:
     return os.path.join(base, "pending", _safe_session(session) + ".json")
+
+
+def _pre_cwd(base: str, session: str, tool: str,
+             tool_use_id: Optional[str]) -> Optional[str]:
+    """The walk root (cwd) recorded by this call's Pre, if it is still pending.
+
+    A Post may report a different cwd than its Pre (a ``cd`` inside the command).
+    The before-snapshot was taken -- and its paths made relative -- against the
+    Pre's cwd, so the after-snapshot must use the same root or the diff compares
+    two different trees. Read-only peek; the pop happens later under the lock."""
+    if not tool_use_id:
+        return None
+    for r in list_pending(base, session):
+        if r.get("id") == tool_use_id and r.get("tool") == tool:
+            c = r.get("cwd")
+            if isinstance(c, str) and os.path.isabs(c) and os.path.isdir(c):
+                return c
+            return None
+    return None
 
 
 def _load_stack(path: str) -> List[Dict]:
@@ -2094,6 +2233,9 @@ def handle_pre(base: str, payload: Dict, tool: str, cwd: str, salt: bytes,
             "id": tool_use_id,
             "tool": tool,
             "file_path": rel_to_cwd(cwd, fp) if fp else None,
+            # Walk root of the before-snapshot: the Post diffs against this, not
+            # its own (possibly cd-changed) cwd.
+            "cwd": cwd,
             "ts": now_ts(base),
             # Number of events already written when this Pre fired (captured before
             # the snapshot). A later Bash uses it to find tools that POSTED in its
@@ -2109,6 +2251,10 @@ def handle_pre(base: str, payload: Dict, tool: str, cwd: str, salt: bytes,
 def handle_post(base: str, payload: Dict, tool: str, cwd: str, salt: bytes,
                 tool_use_id: Optional[str] = None, failed: bool = False) -> None:
     session = payload.get("session_id", "default")
+    # Use the Pre's cwd (the before-snapshot's root) when the command changed
+    # directory, so before/after cover the same tree with the same relative paths.
+    post_cwd = cwd
+    cwd = _pre_cwd(base, session, tool, tool_use_id) or cwd
     tool_input = payload.get("tool_input")
     if not isinstance(tool_input, dict):   # a truthy non-dict (list/str/int) would
         tool_input = {}                    # raise on .get() and silently drop the event
@@ -2255,6 +2401,8 @@ def handle_post(base: str, payload: Dict, tool: str, cwd: str, salt: bytes,
             "cmd_sensitive": cmd_sensitive,
             "concurrent": concurrent,
         }
+        if post_cwd != cwd:
+            event["post_cwd"] = post_cwd
         if after_skip is not None:
             event["snapshot_skipped"] = after_skip.reason
         if before_skipped:
@@ -2617,8 +2765,9 @@ def main() -> int:
     # snapshot files (so no salt is needed).
     if event_name in NONTOOL_EVENTS:
         try:
-            base = data_dir(cwd)
+            base = resolve_store(cwd, payload.get("session_id"))
             ensure_dirs(base)
+            prune_stale_store(base)
             if event_name == "UserPromptSubmit":
                 handle_user_prompt(base, payload)
             else:  # Stop / SubagentStop
@@ -2640,8 +2789,9 @@ def main() -> int:
         return 0
 
     try:
-        base = data_dir(cwd)
+        base = resolve_store(cwd, payload.get("session_id"))
         ensure_dirs(base)
+        prune_stale_store(base)
         salt = get_salt(base)
         if event_name == "PreToolUse":
             handle_pre(base, payload, tool, cwd, salt, tool_use_id)

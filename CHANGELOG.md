@@ -92,6 +92,28 @@ borrowing a neighbour's rate.
   `--session ""` used to fall through to *every* session; it now means the
   session stored as `.ndjson` (usually none, so an empty result).
 
+### A `cd` inside a Bash command no longer splits the call across two stores
+
+Claude Code reports the cwd *after* a command's own `cd` on the Post, and the
+store was keyed purely on the payload cwd. `cd sub && echo hi > ../new.txt && rm
+../keep.txt` therefore put its Pre in `A/.alog` and its Post in `A/sub/.alog`: the
+Post found no Pre (`had_before: false`, no changes -- the parent-level write and
+delete vanished from the audit), the orphan Pre made every later `Bash` in `A`
+`ambiguous` for up to the 6 h pending TTL, and the session fragmented into one
+store per `cd` target. The hook now reuses the store that already holds the
+session (found at the cwd or an ancestor, then at `$CLAUDE_PROJECT_DIR`; bounded
+`lstat` calls, no tree walk; only a real directory owned by the current user is
+adopted), and the Pre records its walk root so the Post diffs the same tree. Such
+an event carries `post_cwd` alongside `cwd` (the walk root its paths are relative
+to).
+
+### Per-session cache files are pruned
+
+`manifests/`, `pending/` and `cursors/` gained one file per session and never lost
+any. Files there untouched for 7 days are now deleted, at most once a day per
+store (a marker file's mtime gates the scan, which lists only those three
+directories). Session logs and lock files are never pruned.
+
 ### Tests and demo (#3 Tier 3)
 
 - New coverage for gaps that were promised but untested: rendering a v0.1

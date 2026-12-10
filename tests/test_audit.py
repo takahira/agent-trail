@@ -4129,3 +4129,161 @@ class TestSessionIdValidation(StoreTestCase):
         for raw in ("plain", "a/b", "a_b", "", "..", "日本語", 1, ["x"]):
             with self.subTest(raw=raw):
                 self.assertTrue(alog.valid_session_id(hook._safe_session(raw)))
+
+
+class TestCdAcrossPrePost(StoreTestCase):
+    """A Bash `cd sub && ...` makes Claude Code report a DIFFERENT cwd on the Post
+    than on the Pre. The Post must still find its Pre (same store) and diff against
+    the Pre's walk root, or parent-level changes vanish and an orphan Pre lingers."""
+
+    def _run(self, evn, tid, cwd, command):
+        import sys
+
+        class FakeStdin:
+            def __init__(self, d):
+                self.buffer = io.BytesIO(d)
+        old = sys.stdin
+        try:
+            sys.stdin = FakeStdin(json.dumps({
+                "hook_event_name": evn, "tool_name": "Bash", "session_id": "cdsess",
+                "cwd": cwd, "tool_use_id": tid,
+                "tool_input": {"command": command}}).encode())
+            hook.main()
+        finally:
+            sys.stdin = old
+
+    def setUp(self):
+        super().setUp()
+        self._saved_env = {k: os.environ.pop(k, None)
+                           for k in ("ALOG_DATA", "CLAUDE_PROJECT_DIR")}
+
+    def tearDown(self):
+        for k, v in self._saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        super().tearDown()
+
+    def test_post_after_cd_pairs_with_pre_and_sees_parent_changes(self):
+        a = self.work
+        sub = os.path.join(a, "sub")
+        os.makedirs(sub)
+        self.wf("keep.txt", b"keep\n")
+        store = os.path.join(a, ".alog")
+        cmd = "cd sub && echo hi > ../new.txt && rm ../keep.txt"
+        self._run("PreToolUse", "t1", a, cmd)
+        self.wf("new.txt", b"hi\n")                       # the command's real effects
+        os.remove(os.path.join(a, "keep.txt"))
+        self._run("PostToolUse", "t1", sub, cmd)
+
+        evs = hook.read_session_events(store, "cdsess")
+        post = [e for e in evs if e.get("tool_use_id") == "t1" and "changes" in e]
+        self.assertEqual(len(post), 1, "Post must land in the Pre's store")
+        post = post[0]
+        self.assertTrue(post["had_before"])
+        got = {c["path"]: c["status"] for c in post["changes"]}
+        self.assertEqual(got.get("new.txt"), "added")
+        self.assertEqual(got.get("keep.txt"), "deleted")
+        self.assertEqual(hook.list_pending(store, "cdsess"), [], "no orphan Pre")
+        self.assertFalse(os.path.exists(os.path.join(sub, ".alog", "pending",
+                                                     "cdsess.json")))
+
+        # A later Bash in A is not made 'ambiguous' by a lingering orphan Pre.
+        self._run("PreToolUse", "t2", a, "echo x > later.txt")
+        self.wf("later.txt", b"x\n")
+        self._run("PostToolUse", "t2", a, "echo x > later.txt")
+        ev2 = [e for e in hook.read_session_events(store, "cdsess")
+               if e.get("tool_use_id") == "t2" and "changes" in e][0]
+        self.assertEqual(ev2["concurrent"], [])
+        rec = [c for c in ev2["changes"] if c["path"] == "later.txt"][0]
+        self.assertEqual(rec.get("attribution"), "exclusive")
+
+    def test_post_after_cd_uses_pre_root_with_alog_data(self):
+        # With a fixed ALOG_DATA the store is shared, but the Post must still diff
+        # against the Pre's walk root, not walk A/sub with sub-relative paths.
+        os.environ["ALOG_DATA"] = self.base
+        a = self.work
+        sub = os.path.join(a, "sub")
+        os.makedirs(sub)
+        self.wf("keep.txt", b"keep\n")
+        self.wf("sub/inner.txt", b"i\n")
+        cmd = "cd sub && rm ../keep.txt"
+        self._run("PreToolUse", "t1", a, cmd)
+        os.remove(os.path.join(a, "keep.txt"))
+        self._run("PostToolUse", "t1", sub, cmd)
+        post = [e for e in hook.read_session_events(self.base, "cdsess")
+                if e.get("tool_use_id") == "t1" and "changes" in e][0]
+        got = {c["path"]: c["status"] for c in post["changes"]
+               if c["status"] != "read"}
+        self.assertEqual(got, {"keep.txt": "deleted"})
+        self.assertEqual(post["cwd"], a)
+        self.assertEqual(post["post_cwd"], sub)
+
+    def test_later_tool_in_subdir_reuses_session_store(self):
+        # Once the session has a store at A, a tool whose cwd is A/sub keeps
+        # writing there instead of fragmenting a new A/sub/.alog.
+        a = self.work
+        sub = os.path.join(a, "sub")
+        os.makedirs(sub)
+        self._run("PreToolUse", "t1", a, "true")
+        self._run("PostToolUse", "t1", a, "true")
+        self._run("PreToolUse", "t2", sub, "true")
+        self._run("PostToolUse", "t2", sub, "true")
+        ids = [e.get("tool_use_id") for e in
+               hook.read_session_events(os.path.join(a, ".alog"), "cdsess")]
+        self.assertIn("t2", ids)
+        self.assertFalse(os.path.exists(os.path.join(sub, ".alog")))
+
+
+class TestStorePruning(StoreTestCase):
+    """Per-session manifests/pending/cursors were never deleted, so the store grew
+    one file per session forever. Stale ones are pruned by mtime, throttled."""
+
+    def _mk(self, sub, name, age_days):
+        p = os.path.join(self.base, sub, name)
+        with open(p, "w") as fh:
+            fh.write("{}")
+        t = time.time() - age_days * 86400
+        os.utime(p, (t, t))
+        return p
+
+    def test_stale_files_pruned_fresh_kept_and_throttled(self):
+        old = [self._mk(s, "old" + ext, 30) for s, ext in
+               (("manifests", ".json"), ("pending", ".json"), ("cursors", ".json"))]
+        fresh = [self._mk(s, "new" + ext, 0) for s, ext in
+                 (("manifests", ".json"), ("pending", ".json"), ("cursors", ".json"))]
+        lock = self._mk("locks", "old.lock", 30)        # locks are never pruned
+        session_log = self._mk("sessions", "old.ndjson", 30)  # audit data is kept
+        hook.prune_stale_store(self.base)
+        for p in old:
+            self.assertFalse(os.path.exists(p), p)
+        for p in fresh + [lock, session_log]:
+            self.assertTrue(os.path.exists(p), p)
+        # Throttled: a second call within the interval does not rescan.
+        again = self._mk("manifests", "old2.json", 30)
+        hook.prune_stale_store(self.base)
+        self.assertTrue(os.path.exists(again))
+
+    def test_main_prunes_stale_manifest(self):
+        import sys
+
+        class FakeStdin:
+            def __init__(self, d):
+                self.buffer = io.BytesIO(d)
+        stale = self._mk("manifests", "gone.json", 30)
+        old, old_env = sys.stdin, os.environ.get("ALOG_DATA")
+        os.environ["ALOG_DATA"] = self.base
+        try:
+            sys.stdin = FakeStdin(json.dumps({
+                "hook_event_name": "PreToolUse", "tool_name": "Bash",
+                "session_id": "p", "cwd": self.work, "tool_use_id": "x",
+                "tool_input": {"command": "true"}}).encode())
+            hook.main()
+        finally:
+            sys.stdin = old
+            if old_env is None:
+                os.environ.pop("ALOG_DATA", None)
+            else:
+                os.environ["ALOG_DATA"] = old_env
+        self.assertFalse(os.path.exists(stale))
