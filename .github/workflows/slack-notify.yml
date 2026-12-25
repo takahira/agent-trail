@@ -1,28 +1,33 @@
 name: Slack on failure
 
-# Optional: pings Slack only when a CI run ends in failure. It no-ops unless the
-# repo has a SLACK_WEBHOOK_URL secret, so a fork inherits nothing.
-# (workflow_run + if(conclusion == failure) scopes it to failures only.)
+# Posts to Slack only when a watched workflow fails or times out. This file is identical
+# in every repository except for the `workflows:` line, which lists every other workflow.
 on:
   workflow_run:
     workflows: ["CI"]
     types: [completed]
 
 permissions:
-  contents: read
+  actions: read # list the jobs of a cancelled run
+  checks: read # read why they were cancelled
 
 jobs:
   notify:
-    # The empty-SLACK_WEBHOOK_URL check in the step below prevents forks from
-    # firing even if they happen to set the secret.
-    # workflow_run uses this repository's secrets even for fork PR runs, so the
-    # head_repository check prevents untrusted forks from triggering Slack.
-    if: ${{ github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.head_repository.full_name == github.repository }}
+    # workflow_run can read repository secrets, so runs started from a fork must not
+    # notify. The owner check keeps this job off in forks, which have no secret.
+    if: >-
+      ${{ contains(fromJSON('["failure", "timed_out", "cancelled"]'), github.event.workflow_run.conclusion)
+          && github.event.workflow_run.head_repository.full_name == github.repository
+          && github.repository_owner == 'takahira' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Notify Slack
         env:
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          GH_TOKEN: ${{ github.token }}
+          CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
           REPO: ${{ github.repository }}
           WF: ${{ github.event.workflow_run.name }}
           BRANCH: ${{ github.event.workflow_run.head_branch }}
@@ -31,18 +36,36 @@ jobs:
           RUN_URL: ${{ github.event.workflow_run.html_url }}
           RUN_NO: ${{ github.event.workflow_run.run_number }}
         run: |
-          if [ -z "$SLACK_WEBHOOK_URL" ]; then
-            echo "SLACK_WEBHOOK_URL not set; skipping"; exit 0
+          result=failed
+          if [ "$CONCLUSION" != "failure" ]; then result="timed out"; fi
+          # A job that hits timeout-minutes is recorded as cancelled, just like a run that
+          # was stopped by hand or replaced by a newer push. Only its annotation differs.
+          if [ "$CONCLUSION" = "cancelled" ]; then
+            notes=""
+            jobs=$(gh api "repos/$REPO/actions/runs/$RUN_ID/jobs?per_page=100" -q '.jobs[] | select(.conclusion == "cancelled") | .id')
+            for job in $jobs; do
+              notes="$notes $(gh api "repos/$REPO/check-runs/$job/annotations" -q '.[].message')"
+            done
+            case "$notes" in
+              *"exceeded the maximum execution time"*) ;;
+              *) echo "Cancelled, but not by a timeout; nothing to report"; exit 0 ;;
+            esac
           fi
-          # branch/title/actor are attacker-controlled on a fork PR: escape
-          # Slack's control characters so a crafted branch name can't inject
-          # <!channel> mentions or disguised <url|label> links.
-          payload=$(jq -n \
+          if [ -z "$SLACK_WEBHOOK_URL" ]; then
+            echo "::error::SLACK_WEBHOOK_URL is not set; the failure was not reported"; exit 1
+          fi
+          # Escape Slack's control characters so a crafted branch name or title cannot
+          # inject <!channel> mentions or disguised <url|label> links.
+          payload=$(jq -n --arg result "$result" \
             --arg repo "$REPO" --arg wf "$WF" --arg branch "$BRANCH" \
             --arg title "$TITLE" --arg actor "$ACTOR" --arg url "$RUN_URL" --arg no "$RUN_NO" \
             'def esc: gsub("&";"&amp;") | gsub("<";"&lt;") | gsub(">";"&gt;");
-             {text: ":red_circle: *Run failed* — `\($repo)` (\($branch|esc)) / \($wf) #\($no)\n\($title|esc)\n<\($url)|View run> · @\($actor|esc)"}')
-          # -f so a non-2xx Slack response (revoked/invalid webhook, 429) makes
-          # curl exit non-zero and fails this step. Without it curl exits 0 on
-          # any HTTP status and a delivery failure would pass silently.
-          curl -sSf --retry 3 --retry-delay 2 --retry-all-errors -X POST -H 'Content-type: application/json' --data "$payload" "$SLACK_WEBHOOK_URL"
+             {text: ":red_circle: *CI \($result)* — `\($repo)` (\($branch|esc)) / \($wf|esc) #\($no)\n\($title|esc)\n<\($url)|View run> · @\($actor|esc)"}')
+          # -f fails on 4xx/5xx, but an incomplete webhook URL answers with a redirect,
+          # which curl treats as success. Only the body "ok" means Slack accepted it.
+          reply=$(curl -sSf --connect-timeout 10 --max-time 30 --retry 3 --retry-delay 2 --retry-all-errors \
+            -X POST -H 'Content-type: application/json' --data "$payload" "$SLACK_WEBHOOK_URL")
+          echo "Slack replied: ${reply:-(empty)}"
+          if [ "$reply" != "ok" ]; then
+            echo "::error::Slack did not accept the notification"; exit 1
+          fi
